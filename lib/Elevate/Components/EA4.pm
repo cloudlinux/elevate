@@ -115,6 +115,11 @@ sub _cleanup_rpm_db ($self) {
     # Only do this if additional prefix packages have been added
     if ( $self->_has_non_ea_prefix_packages() ) {
         my @supported_non_ea_prefix_packages = $self->_get_installed_non_ea_prefix_supported_packages();
+
+        # Recorded for the same backstop as the ea- packages: if ea_install_profile
+        # fails after the upgrade, nothing else would reinstall these (alt-php on
+        # CloudLinux, for instance).
+        Elevate::StageFile::update_stage_file( { 'non_ea_prefix_packages_to_restore' => [ sort @supported_non_ea_prefix_packages ] } );
         Elevate::PkgMgr::remove(@supported_non_ea_prefix_packages);
     }
 
@@ -278,13 +283,18 @@ sub _restore_ea_addons ($self) {
 
 sub _restore_ea_prefix_packages ($self) {
 
-    my $packages = Elevate::StageFile::read_stage_file('ea_prefix_packages_to_restore');
-    return unless ref $packages eq 'ARRAY' && @$packages;
+    # Both lists come from _cleanup_rpm_db. A stage file written before the
+    # non-ea prefix list was recorded has only the first.
+    my @packages = map {
+        my $list = Elevate::StageFile::read_stage_file($_);
+        ref $list eq 'ARRAY' ? @$list : ()
+    } qw{ ea_prefix_packages_to_restore non_ea_prefix_packages_to_restore };
+    return unless @packages;
 
-    my @missing = $self->_ea_prefix_packages_missing($packages);
+    my @missing = $self->_ea_prefix_packages_missing( \@packages );
     return unless @missing;
 
-    INFO( sprintf( 'Reinstalling %d ea-prefix package(s) not restored by ea_install_profile.', scalar @missing ) );
+    INFO( sprintf( 'Reinstalling %d EA4 package(s) not restored by ea_install_profile.', scalar @missing ) );
 
     eval { Elevate::PkgMgr::install_with_options( ['--skip-broken'], \@missing ); 1 } or do {
         WARN( "ea-prefix reinstall raised an error: " . ( $@ || 'unknown' ) );
@@ -295,7 +305,7 @@ sub _restore_ea_prefix_packages ($self) {
 
     my $pkg_list = join "\n", map { "  - $_" } @still_missing;
     Elevate::Notify::add_final_notification(
-        "elevate-cpanel removed the following ea-prefix packages in pre_distro_upgrade and could not reinstall them post-upgrade:\n$pkg_list\n\nPlease reinstall them manually once their target-OS dependencies are resolvable (e.g. dnf install <packages>).",
+        "elevate-cpanel removed the following EA4 packages in pre_distro_upgrade and could not reinstall them post-upgrade:\n$pkg_list\n\nPlease reinstall them manually once their target-OS dependencies are resolvable (e.g. dnf install <packages>).",
         1
     );
 
@@ -303,7 +313,9 @@ sub _restore_ea_prefix_packages ($self) {
 }
 
 sub _ea_prefix_packages_missing ( $self, $packages ) {
-    my $installed = Elevate::PkgMgr::get_installed_pkgs('ea-*');
+
+    # Unfiltered: the list also holds packages under the additional EA4 prefixes.
+    my $installed = Elevate::PkgMgr::get_installed_pkgs();
     return grep { !exists $installed->{$_} } @$packages;
 }
 

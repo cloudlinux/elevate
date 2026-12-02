@@ -636,7 +636,7 @@ sub test_restore_ea_prefix_packages : Test(15) ($self) {
     Elevate::StageFile::update_stage_file( { ea_prefix_packages_to_restore => [ 'ea-apache24', 'ea-php83' ] } );
     is $ea4->_restore_ea_prefix_packages(), undef,                                                      'completes when the reinstall restores the missing package';
     is \@install_calls,                     [ { options => ['--skip-broken'], pkgs => ['ea-php83'] } ], 'reinstalls only the missing package with --skip-broken';
-    message_seen( INFO => qr/Reinstalling 1 ea-prefix package/ );
+    message_seen( INFO => qr/Reinstalling 1 EA4 package/ );
     is \@notifications, [], 'no notification when the reinstall succeeds';
 
     # A package cannot be reinstalled: surface a final notification naming it.
@@ -652,9 +652,114 @@ sub test_restore_ea_prefix_packages : Test(15) ($self) {
     $stage_file->unlink;
     Elevate::StageFile::update_stage_file( { ea_prefix_packages_to_restore => [ 'ea-apache24', 'ea-php83', 'ea-nodejs10' ] } );
     is $ea4->_restore_ea_prefix_packages(), undef, 'completes when a package cannot be restored';
-    message_seen( INFO => qr/Reinstalling 2 ea-prefix package/ );
+    message_seen( INFO => qr/Reinstalling 2 EA4 package/ );
     is scalar(@notifications), 1, 'final notification surfaced when a package cannot be reinstalled';
     like $notifications[0], qr/ea-nodejs10/, 'notification names the package that could not be reinstalled';
+
+    return;
+}
+
+sub test_cleanup_rpm_db_records_non_ea_prefix_packages : Test(6) ($self) {
+
+    my $ea4 = cpev->new->get_component('EA4');
+
+    my @remove_calls;
+    my $mock_pkgmgr = Test::MockModule->new('Elevate::PkgMgr');
+    $mock_pkgmgr->redefine(
+        get_installed_pkgs => sub (@filter) {
+            return { 'ea-apache24' => 1, 'ea-php83' => 1 };
+        },
+        remove => sub (@pkgs) { push @remove_calls, [@pkgs]; return; },
+    );
+
+    my @non_ea   = ( 'alt-php83-cli', 'alt-nodejs20', 'alt-php83' );
+    my $mock_ea4 = Test::MockModule->new('Elevate::Components::EA4');
+    $mock_ea4->redefine(
+        _has_non_ea_prefix_packages                     => sub { return scalar @non_ea ? 1 : 0; },
+        _get_installed_non_ea_prefix_supported_packages => sub { return @non_ea; },
+    );
+
+    # Packages under an additional prefix (alt-php on CloudLinux) are removed together with the
+    # ea- packages, so they must be recorded for the post-upgrade backstop as well.
+    is $ea4->_cleanup_rpm_db(),                                                  undef,                                            '_cleanup_rpm_db completes';
+    is Elevate::StageFile::read_stage_file('ea_prefix_packages_to_restore'),     [ 'ea-apache24', 'ea-php83' ],                    'ea- packages are recorded';
+    is Elevate::StageFile::read_stage_file('non_ea_prefix_packages_to_restore'), [ 'alt-nodejs20', 'alt-php83', 'alt-php83-cli' ], 'non-ea prefix packages are recorded, sorted';
+    is \@remove_calls,                                                           [ ['ea-*'], [@non_ea] ],                          'ea- packages, then the non-ea prefix packages, are removed';
+
+    # Without additional prefix packages nothing extra is recorded or removed.
+    @non_ea       = ();
+    @remove_calls = ();
+    $stage_file->unlink;
+    $ea4->_cleanup_rpm_db();
+    is Elevate::StageFile::read_stage_file( 'non_ea_prefix_packages_to_restore', undef ), undef,        'no non-ea prefix record without such packages';
+    is \@remove_calls,                                                                    [ ['ea-*'] ], 'only the ea- packages are removed';
+
+    return;
+}
+
+sub test_restore_ea_prefix_packages_includes_non_ea_prefix : Test(11) ($self) {
+
+    my $ea4 = cpev->new->get_component('EA4');
+
+    # Honour the glob filter the way Cpanel::Pkgr::installed_packages does, so a lookup
+    # limited to 'ea-*' cannot see the alt-* packages.
+    my %installed;
+    my @install_calls;
+    my %unavailable = ( 'alt-php44' => 1 );                       # e.g. not built for the target OS
+    my $mock_pkgmgr = Test::MockModule->new('Elevate::PkgMgr');
+    $mock_pkgmgr->redefine(
+        get_installed_pkgs => sub (@filter) {
+            my @re = map { my $g = quotemeta $_; $g =~ s/\\\*/.*/g; qr/^$g$/ } @filter;
+            return {
+                map { $_ => 1 } grep {
+                    my $p = $_;
+                    !@re || grep { $p =~ $_ } @re
+                } keys %installed
+            };
+        },
+        install_with_options => sub ( $options, $pkgs ) {
+            push @install_calls, { options => $options, pkgs => [@$pkgs] };
+            $installed{$_} = 1 for grep { !$unavailable{$_} } @$pkgs;
+            return;
+        },
+    );
+
+    my @notifications;
+    my $mock_notify = Test::MockModule->new('Elevate::Notify');
+    $mock_notify->redefine( add_final_notification => sub ( $msg, $warn = 0 ) { push @notifications, $msg; return 1; } );
+
+    # The failure seen in the field: ea_install_profile aborted on an unreachable repository,
+    # so only part of the EA4 set is back and almost none of the alt-php packages.
+    %installed = ( 'ea-apache24' => 1, 'alt-php83-common' => 1 );
+    Elevate::StageFile::update_stage_file(
+        {
+            ea_prefix_packages_to_restore     => [ 'ea-apache24', 'ea-php83' ],
+            non_ea_prefix_packages_to_restore => [ 'alt-php44',   'alt-php83', 'alt-php83-cli', 'alt-php83-common' ],
+        }
+    );
+    is $ea4->_restore_ea_prefix_packages(), undef,                                                                                                   'completes';
+    is \@install_calls,                     [ { options => ['--skip-broken'], pkgs => [ 'ea-php83', 'alt-php44', 'alt-php83', 'alt-php83-cli' ] } ], 'reinstalls the missing ea- and alt- packages, not the installed alt- one';
+    message_seen( INFO => qr/Reinstalling 4 EA4 package/ );
+    is scalar(@notifications), 1, 'one final notification for what could not be reinstalled';
+    like $notifications[0],   qr/alt-php44/,          'notification names the alt- package that could not be reinstalled';
+    unlike $notifications[0], qr/alt-php83|ea-php83/, 'notification does not name packages that were reinstalled';
+
+    # Only alt- packages are missing: the backstop still acts on them.
+    %installed     = ( 'ea-apache24' => 1, 'ea-php83' => 1 );
+    @install_calls = ();
+    @notifications = ();
+    %unavailable   = ();
+    $stage_file->unlink;
+    Elevate::StageFile::update_stage_file(
+        {
+            ea_prefix_packages_to_restore     => [ 'ea-apache24', 'ea-php83' ],
+            non_ea_prefix_packages_to_restore => ['alt-php83'],
+        }
+    );
+    $ea4->_restore_ea_prefix_packages();
+    message_seen( INFO => qr/Reinstalling 1 EA4 package/ );
+    is \@install_calls, [ { options => ['--skip-broken'], pkgs => ['alt-php83'] } ], 'reinstalls alt- packages when every ea- package is back';
+    is \@notifications, [],                                                          'no notification when everything is reinstalled';
 
     return;
 }
